@@ -95,6 +95,10 @@ run h.csv
 check "exit 0 with BOM, CRLF and blank line" 0 $?
 expect_file "keeps BOM, CRLF and blank line" h.csv '\xef\xbb\xbfINDEX,IP_ADDR,DESC,RESULT\r\n1, 127.0.0.1 ,a,OK\r\n\r\n2,"127.0.0.1",b,OK\r\n'
 
+printf "${header}1,127.0.0.1,\xc7\xc1\xb8\xb0\xc5\xcd,\n" >cp949.csv
+LC_ALL=C.UTF-8 run cp949.csv
+expect_file "reads a CP949 file under a UTF-8 locale" cp949.csv "${header}1,127.0.0.1,\xc7\xc1\xb8\xb0\xc5\xcd,OK\n"
+
 printf "${header}1,,spare,\n2,-f,option,\n" >i.csv
 run i.csv
 expect_file "skips rows without a usable address" i.csv "${header}1,,spare,\n2,-f,option,\n"

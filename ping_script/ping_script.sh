@@ -1,53 +1,128 @@
 #!/bin/bash
+# CSV(INDEX,IP_ADDR,DESC,RESULT,...)의 IP_ADDR 에 ping 하고 RESULT 열에 OK/FAIL 을 기록한다.
+# 사용법: ping_script.sh [csv 파일]
+# 종료 코드: 0 모두 OK, 1 FAIL 있음, 2 입력 또는 실행 오류
 
-# CSV 파일 지정
-read -e -p "csv 파일지정: " csv_file
+PARALLEL=32
+BOM=$'\xef\xbb\xbf'
 
-if [ ! -f "$csv_file" ]; then
-	echo "CSV file doesn't exist: $csv_file"
-	exit 1
+die() {
+	echo "$*" >&2
+	exit 2
+}
+
+# 한 줄을 fields 배열로 나눈다. 따옴표를 남기므로 ',' 로 합치면 원문이 된다.
+split_csv() {
+	# 바이트 단위로 처리해야 UTF-8 로캘에서도 CP949 파일이 해석된다.
+	local LC_ALL=C
+	local rest=$1
+	local re='^("([^"]|"")*"|[^",][^,]*)?(,(.*))?$'
+	fields=()
+	while [[ $rest =~ $re ]]; do
+		fields+=("${BASH_REMATCH[1]}")
+		[[ -n ${BASH_REMATCH[3]} ]] || return 0
+		rest=${BASH_REMATCH[4]}
+	done
+	return 1
+}
+
+# 앞뒤의 공백과 따옴표를 뺀 값을 REPLY 에 담는다.
+bare() {
+	local LC_ALL=C
+	local re='^[[:space:]"]*(.*[^[:space:]"])?[[:space:]"]*$'
+	[[ $1 =~ $re ]]
+	REPLY=${BASH_REMATCH[1]}
+}
+
+# lines[$1] 의 4번째 열을 $2 로 바꾼다. 줄 끝의 CR 은 유지한다.
+set_result() {
+	local line=${lines[$1]} cr=''
+	[[ $line == *$'\r' ]] && cr=$'\r' line=${line%$'\r'}
+	split_csv "$line"
+	fields[2]=${fields[2]-}
+	fields[3]=$2
+	local IFS=,
+	lines[$1]=${fields[*]}$cr
+}
+
+ping_host() {
+	if [[ $OSTYPE == linux* ]]; then
+		ping -c 1 -W 1 "$1" >/dev/null 2>&1
+	elif [[ $1 == *:* ]]; then
+		ping -n 1 -w 1000 "$1" >/dev/null 2>&1
+	else
+		# Windows ping 은 "대상 호스트에 연결할 수 없음"에도 0 을 반환할 수 있다.
+		ping -4 -n 1 -w 1000 "$1" 2>/dev/null | grep -q 'TTL='
+	fi
+}
+
+case $OSTYPE in
+linux* | msys* | cygwin*) ;;
+*) die "지원하지 않는 OS: $OSTYPE" ;;
+esac
+
+csv_file=$1
+if [[ -z $csv_file ]]; then
+	read -r -e -p "csv 파일지정: " csv_file
+	# 'my\ hosts.csv' 처럼 이스케이프해서 입력한 경로
+	# shellcheck disable=SC2162
+	[[ -f $csv_file ]] || read csv_file <<<"$csv_file"
 fi
+[[ -f $csv_file ]] || die "CSV file doesn't exist: $csv_file"
+[[ -r $csv_file && -w $csv_file ]] || die "CSV 파일을 읽고 쓸 수 없습니다: $csv_file"
 
-temp_file=$(mktemp)
+mapfile -t lines <"$csv_file"
+
+header=${lines[0]-}
+header=${header#"$BOM"}
+split_csv "${header%$'\r'}" &&
+	bare "${fields[0]-}" && [[ $REPLY == INDEX ]] &&
+	bare "${fields[1]-}" && [[ $REPLY == IP_ADDR ]] ||
+	die "첫 줄이 INDEX,IP_ADDR 로 시작하는 CSV 가 아닙니다: $csv_file"
+bare "${fields[3]-}"
+# SKIP 은 이전 버전이 헤더에 덮어쓴 값
+[[ -z $REPLY || $REPLY == SKIP ]] && set_result 0 RESULT
+
+# ping 을 시작하기 전에 모든 줄을 해석해, 읽을 수 없는 파일은 건드리지 않는다.
+targets=()
+for ((i = 1; i < ${#lines[@]}; i++)); do
+	line=${lines[i]%$'\r'}
+	[[ -n $line ]] || continue
+	split_csv "$line" || die "$((i + 1))번째 줄을 해석할 수 없습니다: $csv_file"
+	bare "${fields[1]-}"
+	if [[ -z $REPLY || $REPLY == -* ]]; then
+		echo "$((i + 1))번째 줄은 IP 가 없어 건너뜁니다." >&2
+	else
+		targets[i]=$REPLY
+	fi
+done
+
 ok_count=0
 fail_count=0
-
-IFS=","
-while IFS=, read -r index ip_addr desc result; do
-	if [ "$index" == "INDEX" ]; then
-		result="SKIP"
-	else
-		# 리눅스
-		# if ping -c 1 -W 0.5 "$ip_addr" > /dev/null; then
-		if ping -n 1 -w 1 "$ip_addr" > /dev/null; then
-			result="OK"
+for ((start = 1; start < ${#lines[@]}; start += PARALLEL)); do
+	pids=()
+	for ((i = start; i < start + PARALLEL; i++)); do
+		[[ -n ${targets[i]-} ]] || continue
+		ping_host "${targets[i]}" &
+		pids[i]=$!
+	done
+	for i in "${!pids[@]}"; do
+		if wait "${pids[i]}"; then
+			result=OK color=32
+			ok_count=$((ok_count + 1))
 		else
-			result="FAIL"
+			result=FAIL color=31
+			fail_count=$((fail_count + 1))
 		fi
-	fi
-	if [ result == "SKIP" ]; then
-		true
-	else
-		echo "$index,$ip_addr,$desc,$result" >> "$temp_file"
-	fi
-	if [ "$result" == "OK" ]; then
-   		 printf "INDEX: %-5s, IPADDR: %-14s, DESC: %-20s, RESULT: \033[32m%s\033[0m\n" "$index" "$ip_addr" "$desc" "$result"
-	elif [ "$result" == "FAIL" ]; then
-    		printf "INDEX: %-5s, IPADDR: %-14s, DESC: %-20s, RESULT: \033[31m%s\033[0m\n" "$index" "$ip_addr" "$desc" "$result"
-	else
-   		 printf "INDEX: %-5s, IPADDR: %-14s, DESC: %-20s, RESULT: %s\n" "$index" "$ip_addr" "$desc" "$result"
-	fi
-done < "$csv_file"
+		set_result "$i" "$result"
+		printf 'INDEX: %-5s, IPADDR: %-14s, DESC: %-20s, RESULT: \033[%sm%s\033[0m\n' \
+			"${fields[0]}" "${targets[i]}" "${fields[2]}" "$color" "$result"
+	done
+done
 
-mv "$temp_file" "$csv_file"
-
-while IFS=, read -r index ip_addr desc result; do
-	if [ "$result" == "OK" ]; then
-		((ok_count++))
-	elif [ "$result" == "FAIL" ]; then
-		((fail_count++))
-	fi
-done < "$csv_file"
+cp -p -- "$csv_file" "$csv_file.bak" || die "백업에 실패해 원본을 변경하지 않았습니다."
+printf '%s\n' "${lines[@]}" >"$csv_file" || die "기록에 실패했습니다. 원본: $csv_file.bak"
 
 echo "OK Count: $ok_count"
 echo "FAIL Count: $fail_count"
+((fail_count == 0)) || exit 1
