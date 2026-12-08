@@ -16,12 +16,12 @@ split_csv() {
 	# 바이트 단위로 처리해야 UTF-8 로캘에서도 CP949 파일이 해석된다.
 	local LC_ALL=C
 	local rest=$1
-	local re='^("([^"]|"")*"|[^",][^,]*)?(,(.*))?$'
+	local re='^([[:blank:]]*"([^"]|"")*"[[:blank:]]*|[[:blank:]]*([^",[:blank:]][^,]*)?)(,(.*))?$'
 	fields=()
 	while [[ $rest =~ $re ]]; do
 		fields+=("${BASH_REMATCH[1]}")
-		[[ -n ${BASH_REMATCH[3]} ]] || return 0
-		rest=${BASH_REMATCH[4]}
+		[[ -n ${BASH_REMATCH[4]} ]] || return 0
+		rest=${BASH_REMATCH[5]}
 	done
 	return 1
 }
@@ -48,11 +48,10 @@ set_result() {
 ping_host() {
 	if [[ $OSTYPE == linux* ]]; then
 		ping -c 1 -W 1 "$1" >/dev/null 2>&1
-	elif [[ $1 == *:* ]]; then
-		ping -n 1 -w 1000 "$1" >/dev/null 2>&1
 	else
-		# Windows ping 은 "대상 호스트에 연결할 수 없음"에도 0 을 반환할 수 있다.
-		ping -4 -n 1 -w 1000 "$1" 2>/dev/null | grep -q 'TTL='
+		# Windows ping 은 "대상 호스트에 연결할 수 없음"에도 0 을 반환할 수 있어 응답 내용을 본다.
+		# IPv4 응답에는 TTL= 이 있고, IPv6 응답에는 시간 값(=3ms, <1ms)만 있다.
+		ping -n 1 -w 1000 "$1" 2>/dev/null | LC_ALL=C grep -qE 'TTL=|[=<][0-9]+ ?ms'
 	fi
 }
 
@@ -60,6 +59,7 @@ case $OSTYPE in
 linux* | msys* | cygwin*) ;;
 *) die "지원하지 않는 OS: $OSTYPE" ;;
 esac
+command -v ping >/dev/null || die "ping 명령을 찾을 수 없습니다."
 
 csv_file=$1
 if [[ -z $csv_file ]]; then
@@ -80,8 +80,11 @@ split_csv "${header%$'\r'}" &&
 	bare "${fields[1]-}" && [[ $REPLY == IP_ADDR ]] ||
 	die "첫 줄이 INDEX,IP_ADDR 로 시작하는 CSV 가 아닙니다: $csv_file"
 bare "${fields[3]-}"
-# SKIP 은 이전 버전이 헤더에 덮어쓴 값
-[[ -z $REPLY || $REPLY == SKIP ]] && set_result 0 RESULT
+case $REPLY in
+RESULT) ;;
+'' | SKIP) set_result 0 RESULT ;; # SKIP 은 이전 버전이 헤더에 덮어쓴 값
+*) die "4번째 열에 결과를 기록하므로 열 이름이 RESULT 여야 합니다: $csv_file" ;;
+esac
 
 # ping 을 시작하기 전에 모든 줄을 해석해, 읽을 수 없는 파일은 건드리지 않는다.
 targets=()
@@ -92,6 +95,8 @@ for ((i = 1; i < ${#lines[@]}; i++)); do
 	bare "${fields[1]-}"
 	if [[ -z $REPLY || $REPLY == -* ]]; then
 		echo "$((i + 1))번째 줄은 IP 가 없어 건너뜁니다." >&2
+		# 이번에 확인하지 않은 행에 이전 결과가 남지 않게 한다.
+		[[ -z ${fields[3]-} ]] || set_result "$i" ''
 	else
 		targets[i]=$REPLY
 	fi
@@ -121,7 +126,14 @@ for ((start = 1; start < ${#lines[@]}; start += PARALLEL)); do
 done
 
 cp -p -- "$csv_file" "$csv_file.bak" || die "백업에 실패해 원본을 변경하지 않았습니다."
-printf '%s\n' "${lines[@]}" >"$csv_file" || die "기록에 실패했습니다. 원본: $csv_file.bak"
+# 임시 파일에 모두 쓴 뒤 이름을 바꿔, 기록 도중 실패해도 원본이 잘리지 않게 한다.
+# 심볼릭 링크는 가리키는 파일을 바꾸고, cp -p 로 권한을 이어받는다.
+target=$(readlink -f -- "$csv_file")
+tmp=$target.tmp.$$
+cp -p -- "$target" "$tmp" && printf '%s\n' "${lines[@]}" >"$tmp" && mv -f -- "$tmp" "$target" || {
+	rm -f -- "$tmp"
+	die "기록에 실패해 원본을 변경하지 않았습니다: $csv_file"
+}
 
 echo "OK Count: $ok_count"
 echo "FAIL Count: $fail_count"

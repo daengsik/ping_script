@@ -14,10 +14,14 @@ host=${!#}
 [[ -n $PING_DELAY ]] && sleep "$PING_DELAY"
 case "$*" in
 "-c 1 -W 1 $host") [[ $host == 127.0.0.1 ]] ;;
-"-4 -n 1 -w 1000 $host")
+"-n 1 -w 1000 $host")
 	case $host in
 	127.0.0.1) echo "Reply from $host: bytes=32 time<1ms TTL=128" ;;
-	10.9.9.9) echo "Reply from 10.0.0.1: Destination host unreachable." ;;
+	::1 | v6only.example) echo "Reply from ::1: time<1ms" ;;
+	fe80::1) echo "fe80::1의 응답: 시간=3ms" ;;
+	10.9.9.9 | 2001:db8::5)
+		echo "Reply from 10.0.0.1: Destination host unreachable."
+		echo "    Minimum = 0ms, Maximum = 0ms, Average = 0ms" ;;
 	*) echo "Request timed out."; exit 1 ;;
 	esac ;;
 *) echo "unexpected ping args: $*" >&2; exit 2 ;;
@@ -116,7 +120,11 @@ expect_file "writes through the symlink" real.csv "${header}1,127.0.0.1,a,OK\n"
 
 printf "${header}1,127.0.0.1,a,\n2,10.9.9.9,b,\n3,10.0.0.3,c,\n" >w.csv
 os=msys run w.csv
-expect_file "Windows needs TTL= for OK" w.csv "${header}1,127.0.0.1,a,OK\n2,10.9.9.9,b,FAIL\n3,10.0.0.3,c,FAIL\n"
+expect_file "Windows needs a real reply for OK" w.csv "${header}1,127.0.0.1,a,OK\n2,10.9.9.9,b,FAIL\n3,10.0.0.3,c,FAIL\n"
+
+printf "${header}1,::1,a,\n2,v6only.example,b,\n3,fe80::1,c,\n4,2001:db8::5,d,\n" >w6.csv
+os=msys run w6.csv
+expect_file "Windows reads IPv6 replies" w6.csv "${header}1,::1,a,OK\n2,v6only.example,b,OK\n3,fe80::1,c,OK\n4,2001:db8::5,d,FAIL\n"
 
 os=darwin22 run b.csv
 check "exit 2 on an unsupported OS" 2 $?
@@ -140,6 +148,41 @@ printf "${header}1,127.0.0.1,a,\n" >k.csv
 cp k.csv k.orig
 PING_DELAY=2 OSTYPE=linux-gnu timeout 0.5 bash "$script" k.csv >out 2>&1
 check "an interrupted run leaves the file alone" "$(content k.orig)" "$(content k.csv)"
+
+# 파일 크기 제한(1KiB)으로 결과를 쓰는 도중에 실패시킨다.
+{
+	printf 'INDEX,IP_ADDR,DESC\n'
+	for n in {10..29}; do printf '%s,127.0.0.1,%036d\n' "$n" 0; done
+} >full.csv
+cp full.csv full.orig
+(ulimit -f 1 && OSTYPE=linux-gnu bash "$script" full.csv </dev/null >/dev/null 2>&1)
+check "a failed write leaves the file whole" "$(content full.orig)" "$(content full.csv)"
+
+mkdir empty
+PATH=$work/empty OSTYPE=linux-gnu "$BASH" "$script" b.csv </dev/null >out 2>&1
+check "exit 2 when ping is missing" 2 $?
+check "records nothing when ping is missing" 0 "$(grep -c 'RESULT:' out)"
+
+printf 'INDEX,IP_ADDR,DESC,OWNER\n1,127.0.0.1,a,kim\n' >owner.csv
+cp owner.csv owner.orig
+run owner.csv
+check "exit 2 when column 4 is not RESULT" 2 $?
+check "leaves another 4th column alone" "$(content owner.orig)" "$(content owner.csv)"
+
+printf "${header}1,127.0.0.1, \"p, 2F\" ,,x\n" >q.csv
+run q.csv
+expect_file "reads blanks around a quoted field" q.csv "${header}1,127.0.0.1, \"p, 2F\" ,OK,x\n"
+printf "${header}1,127.0.0.1, \"p, 2F\",\n" >q2.csv
+run q2.csv
+expect_file "keeps a quoted field after a blank" q2.csv "${header}1,127.0.0.1, \"p, 2F\",OK\n"
+
+printf 'INDEX,IP_ADDR,DESC,RESULT\r1,127.0.0.1,a,\r' >cr.csv
+run cr.csv
+check "exit 2 for CR-only line endings" 2 $?
+
+printf "${header}1,,spare,OK\n" >stale.csv
+run stale.csv
+expect_file "clears the old result of a skipped row" stale.csv "${header}1,,spare,\n"
 
 echo "failures: $failures"
 [[ $failures == 0 ]]
